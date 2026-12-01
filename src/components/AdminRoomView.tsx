@@ -11,6 +11,10 @@ interface AdminRoomViewProps {
   memberIdMap?: Record<string, string>;
   activityLog: ActivityLogEntry[];
   storageInfo?: StorageInfo | null;
+  checkingDb?: boolean;
+  testingDbWrite?: boolean;
+  onCheckDbHealth?: () => Promise<void>;
+  onTestDbWrite?: () => Promise<void>;
   onAdminAction: (payload: Record<string, unknown>) => Promise<void>;
   onRequestAdminAccess: () => Promise<void>;
   apiFetch?: (url: string, options?: RequestInit) => Promise<any>;
@@ -24,6 +28,10 @@ export default function AdminRoomView({
   memberIdMap = {},
   activityLog,
   storageInfo = null,
+  checkingDb = false,
+  testingDbWrite = false,
+  onCheckDbHealth,
+  onTestDbWrite,
   onAdminAction,
   onRequestAdminAccess,
   apiFetch,
@@ -528,28 +536,29 @@ export default function AdminRoomView({
             <div>
               {liveStorageInfo?.isPersistent && liveStorageInfo?.dbConnected === false ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#ffe1e5] text-[#9c0006]">
-                  <span className="w-2 h-2 rounded-full bg-[#dc2626]" />
-                  Database Connection Error
+                  <span className="w-2 h-2 rounded-full bg-[#dc2626] animate-pulse" />
+                  Not Connected — Data Not Storing
                 </span>
               ) : liveStorageInfo?.isPersistent ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#dcfce7] text-[#15803d]">
-                  <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
-                  Connected: {liveStorageInfo.providerLabel} — All PCs &amp; phones stay synced
+                  <span className="w-2 h-2 rounded-full bg-[#16a34a] animate-pulse" />
+                  Connected: {liveStorageInfo.providerLabel}
+                  {liveStorageInfo.latencyMs != null ? ` (${liveStorageInfo.latencyMs} ms)` : ""}
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#fef3c7] text-[#92400e]">
                   <span className="w-2 h-2 rounded-full bg-[#f59e0b]" />
-                  {liveStorageInfo?.providerLabel || "Temporary Server Memory (No Cloud DB Connected)"}
+                  Not Connected (Temporary Memory Only)
                 </span>
               )}
             </div>
           </div>
 
-          <div className="p-4 sm:p-5 bg-[#fbfcfe] text-[13px] text-[#2d3446]">
+          <div className="p-4 sm:p-5 bg-[#fbfcfe] text-[13px] text-[#2d3446] space-y-4">
             {liveStorageInfo?.isPersistent && liveStorageInfo?.dbConnected === false ? (
               <div className="p-3.5 rounded-lg bg-[#ffe1e5] border border-[#f5c2c7] text-[#9c0006] space-y-1">
                 <div className="font-bold text-[13px]">
-                  Cloud database error detected
+                  Database Disconnected — Changes are NOT storing
                 </div>
                 <p className="text-[12.5px]">
                   {liveStorageInfo.error || "Unable to connect to the configured cloud database."}
@@ -558,18 +567,10 @@ export default function AdminRoomView({
             ) : liveStorageInfo?.isPersistent ? (
               <div className="flex items-start gap-2.5 text-[#166534]">
                 <span className="font-bold">✓</span>
-                <div className="space-y-1">
-                  <p>
-                    Cloud database <span className="font-semibold">{liveStorageInfo.providerLabel}</span> is active.
-                    Every task, client, team update, and account change saves directly to shared storage using row-locked atomic transactions so all PCs, laptops, and phones stay in sync.
-                  </p>
-                  {liveStorageInfo.lastSavedAt && (
-                    <p className="text-[12px] text-[#15803d] font-medium">
-                      Last synced to database:{" "}
-                      {new Date(liveStorageInfo.lastSavedAt).toLocaleString()}
-                    </p>
-                  )}
-                </div>
+                <p>
+                  Cloud database <span className="font-semibold">{liveStorageInfo.providerLabel}</span> is live and active.
+                  Every task, client, team update, and account change saves atomically so all PCs, laptops, and phones stay synced (auto-checks every 30s).
+                </p>
               </div>
             ) : (
               <div className="p-3.5 rounded-lg bg-[#fffbeb] border border-[#fde68a] text-[#92400e] space-y-1.5">
@@ -586,6 +587,65 @@ export default function AdminRoomView({
                 </p>
               </div>
             )}
+
+            {/* Live DB Telemetry & Action Controls */}
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-[#e2e8f0]">
+              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-x-5 gap-y-1.5 text-[12px] text-[#475569]">
+                <div>
+                  <span className="font-semibold text-[#1f2d5a]">Last checked:</span>{" "}
+                  <span className="font-mono-code">
+                    {liveStorageInfo?.checkedAt
+                      ? new Date(liveStorageInfo.checkedAt).toLocaleTimeString()
+                      : "Pending..."}
+                  </span>
+                </div>
+                <div>
+                  <span className="font-semibold text-[#1f2d5a]">Last saved to DB:</span>{" "}
+                  <span className="font-mono-code">
+                    {liveStorageInfo?.lastSavedAt
+                      ? new Date(liveStorageInfo.lastSavedAt).toLocaleString()
+                      : "—"}
+                  </span>
+                </div>
+                {liveStorageInfo?.latencyMs != null && (
+                  <div>
+                    <span className="font-semibold text-[#1f2d5a]">Latency:</span>{" "}
+                    <span className="font-mono-code">{liveStorageInfo.latencyMs} ms</span>
+                  </div>
+                )}
+                {liveStorageInfo?.writeVerifiedAt && (
+                  <div className="text-[#15803d] font-medium">
+                    <span className="font-semibold">Write check:</span> Verified at{" "}
+                    <span className="font-mono-code">
+                      {new Date(liveStorageInfo.writeVerifiedAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {onCheckDbHealth && (
+                  <button
+                    type="button"
+                    disabled={checkingDb}
+                    onClick={() => onCheckDbHealth()}
+                    className="px-3 py-1.5 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f1f5f9] text-[#1f2d5a] text-[12px] font-bold disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    {checkingDb ? "Checking..." : "Check Connection"}
+                  </button>
+                )}
+                {onTestDbWrite && (
+                  <button
+                    type="button"
+                    disabled={testingDbWrite}
+                    onClick={() => onTestDbWrite()}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#1f2d5a] hover:bg-[#2a3a6e] text-white text-[12px] font-bold disabled:opacity-50 cursor-pointer transition-colors shadow-2xs"
+                  >
+                    {testingDbWrite ? "Testing Save..." : "Test Save to DB"}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

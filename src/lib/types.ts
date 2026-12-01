@@ -135,6 +135,9 @@ export interface StorageInfo {
   dbConnected?: boolean;
   lastSavedAt?: string | null;
   error?: string | null;
+  checkedAt?: string | null;
+  latencyMs?: number | null;
+  writeVerifiedAt?: string | null;
 }
 
 export interface DatabaseSchema {

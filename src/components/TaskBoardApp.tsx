@@ -283,13 +283,96 @@ export default function TaskBoardApp() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [editingTask, setEditingTask] = useState<TaskRecord | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [checkingDb, setCheckingDb] = useState(false);
+  const [testingDbWrite, setTestingDbWrite] = useState(false);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3500);
-  };
+  }, []);
+
+  const checkLiveDbHealth = useCallback(async () => {
+    setCheckingDb(true);
+    try {
+      const res = await fetch("/api/health/db", { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (data?.storage) {
+        setStorageInfo(data.storage);
+      } else if (!res.ok) {
+        setStorageInfo((prev) => ({
+          mode: prev?.mode || "postgres",
+          isPersistent: prev?.isPersistent ?? true,
+          providerLabel: prev?.providerLabel || "Cloud Database",
+          dbConnected: false,
+          lastSavedAt: prev?.lastSavedAt || null,
+          checkedAt: new Date().toISOString(),
+          error: data?.error || `Database health check failed (${res.status})`,
+        }));
+      }
+    } catch {
+      setStorageInfo((prev) => ({
+        mode: prev?.mode || "postgres",
+        isPersistent: prev?.isPersistent ?? true,
+        providerLabel: prev?.providerLabel || "Cloud Database",
+        dbConnected: false,
+        lastSavedAt: prev?.lastSavedAt || null,
+        checkedAt: new Date().toISOString(),
+        error: "Network offline — cannot reach server or database.",
+      }));
+    } finally {
+      setCheckingDb(false);
+    }
+  }, []);
+
+  const handleTestDbWrite = useCallback(async () => {
+    setTestingDbWrite(true);
+    try {
+      const savedToken =
+        sessionToken ||
+        (typeof window !== "undefined"
+          ? window.localStorage.getItem("cap_session_token") || ""
+          : "");
+      const headers = new Headers();
+      if (savedToken) {
+        headers.set("x-cap-token", savedToken);
+      }
+      const res = await fetch("/api/health/db", {
+        method: "POST",
+        cache: "no-store",
+        headers,
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.storage) {
+        setStorageInfo(data.storage);
+        if (data.ok) {
+          showToast(
+            `Database save verified (${data.storage.latencyMs ?? 0} ms)!`
+          );
+        } else {
+          showToast(data.storage.error || "Database write check failed.");
+        }
+      } else {
+        throw new Error(data?.error || `Database write test failed (${res.status})`);
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Network error during database write test.";
+      setStorageInfo((prev) => ({
+        mode: prev?.mode || "postgres",
+        isPersistent: prev?.isPersistent ?? true,
+        providerLabel: prev?.providerLabel || "Cloud Database",
+        dbConnected: false,
+        lastSavedAt: prev?.lastSavedAt || null,
+        checkedAt: new Date().toISOString(),
+        error: msg,
+      }));
+      showToast(msg);
+    } finally {
+      setTestingDbWrite(false);
+    }
+  }, [sessionToken, showToast]);
 
   const apiFetch = useCallback(
     async (url: string, options: RequestInit = {}) => {
@@ -306,14 +389,59 @@ export default function TaskBoardApp() {
         headers.set("x-cap-token", savedToken);
       }
 
-      const res = await fetch(url, {
-        ...options,
-        cache: "no-store",
-        headers,
-      });
-      const data = await res.json();
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          ...options,
+          cache: "no-store",
+          headers,
+        });
+      } catch {
+        const netMsg = "Network error — cannot reach server or store changes in database.";
+        setStorageInfo((prev) => ({
+          mode: prev?.mode || "postgres",
+          isPersistent: prev?.isPersistent ?? true,
+          providerLabel: prev?.providerLabel || "Cloud Database",
+          dbConnected: false,
+          lastSavedAt: prev?.lastSavedAt || null,
+          checkedAt: new Date().toISOString(),
+          error: netMsg,
+        }));
+        throw new Error(netMsg);
+      }
+
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status >= 500) {
+          if (data.storage) {
+            setStorageInfo({ ...data.storage, checkedAt: new Date().toISOString() });
+          } else {
+            setStorageInfo((prev) => ({
+              mode: prev?.mode || "postgres",
+              isPersistent: prev?.isPersistent ?? true,
+              providerLabel: prev?.providerLabel || "Cloud Database",
+              dbConnected: false,
+              lastSavedAt: prev?.lastSavedAt || null,
+              checkedAt: new Date().toISOString(),
+              error: data.error || `Database save failed (${res.status})`,
+            }));
+          }
+        }
         throw new Error(data.error || "Request failed");
+      }
+
+      if (data.lastSavedAt) {
+        setStorageInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                dbConnected: true,
+                lastSavedAt: data.lastSavedAt,
+                checkedAt: new Date().toISOString(),
+                error: null,
+              }
+            : prev
+        );
       }
       return data;
     },
@@ -340,7 +468,10 @@ export default function TaskBoardApp() {
       setUsers(data.users || []);
       setActivityLog(data.activityLog || []);
       if (data.storage) {
-        setStorageInfo(data.storage);
+        setStorageInfo({
+          ...data.storage,
+          checkedAt: data.storage.checkedAt || new Date().toISOString(),
+        });
       }
     } catch (err) {
       console.error("Error loading board:", err);
@@ -384,6 +515,42 @@ export default function TaskBoardApp() {
       document.removeEventListener("visibilitychange", handleSyncCheck);
     };
   }, [currentUser, showTaskModal, showUpdateInfoModal, fetchBoard]);
+
+  // Live database heartbeat every 30s + browser online/offline detection
+  useEffect(() => {
+    if (!currentUser) return;
+
+    checkLiveDbHealth();
+
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      checkLiveDbHealth();
+    }, 30000);
+
+    const handleOffline = () => {
+      setStorageInfo((prev) => ({
+        mode: prev?.mode || "postgres",
+        isPersistent: prev?.isPersistent ?? true,
+        providerLabel: prev?.providerLabel || "Cloud Database",
+        dbConnected: false,
+        lastSavedAt: prev?.lastSavedAt || null,
+        checkedAt: new Date().toISOString(),
+        error: "Device is offline — changes will not save until reconnected.",
+      }));
+    };
+
+    const handleOnline = () => {
+      checkLiveDbHealth();
+    };
+
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [currentUser, checkLiveDbHealth]);
 
   const isAdmin = Boolean(
     currentUser &&
@@ -1516,6 +1683,39 @@ export default function TaskBoardApp() {
 
           {/* Desktop Right Utilities */}
           <div className="hidden md:flex items-center gap-2.5 shrink-0">
+            {storageInfo && (
+              <button
+                type="button"
+                onClick={() => {
+                  checkLiveDbHealth();
+                  setActiveTab("adminroom");
+                }}
+                title={
+                  storageInfo.isPersistent && storageInfo.dbConnected !== false
+                    ? `Live DB: ${storageInfo.providerLabel}${storageInfo.latencyMs != null ? ` (${storageInfo.latencyMs} ms)` : ""}. Click to check sync status.`
+                    : storageInfo.error || "Database not connected — changes may not store across devices."
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold border cursor-pointer transition-colors ${
+                  storageInfo.isPersistent && storageInfo.dbConnected !== false
+                    ? "bg-[#dcfce7] border-[#bbf7d0] text-[#15803d] hover:bg-[#bbf7d0]"
+                    : "bg-[#ffe1e5] border-[#f5c2c7] text-[#9c0006] hover:bg-[#ffc7ce]"
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    storageInfo.isPersistent && storageInfo.dbConnected !== false
+                      ? "bg-[#16a34a] animate-pulse"
+                      : "bg-[#dc2626] animate-pulse"
+                  }`}
+                />
+                <span>
+                  {storageInfo.isPersistent && storageInfo.dbConnected !== false
+                    ? "DB Live"
+                    : "DB Not Connected"}
+                </span>
+              </button>
+            )}
+
             <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[#3b4254] border border-[#ccd1de] bg-[#f8f9fc] rounded-lg px-2.5 py-1">
               <span>Date:</span>
               <input
@@ -1593,6 +1793,39 @@ export default function TaskBoardApp() {
 
           {/* Mobile Right Utilities */}
           <div className="flex md:hidden items-center gap-1.5 shrink-0">
+            {storageInfo && (
+              <button
+                type="button"
+                onClick={() => {
+                  checkLiveDbHealth();
+                  setActiveTab("adminroom");
+                }}
+                title={
+                  storageInfo.isPersistent && storageInfo.dbConnected !== false
+                    ? "DB Live"
+                    : "DB Not Connected"
+                }
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-bold border cursor-pointer ${
+                  storageInfo.isPersistent && storageInfo.dbConnected !== false
+                    ? "bg-[#dcfce7] border-[#bbf7d0] text-[#15803d]"
+                    : "bg-[#ffe1e5] border-[#f5c2c7] text-[#9c0006]"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    storageInfo.isPersistent && storageInfo.dbConnected !== false
+                      ? "bg-[#16a34a] animate-pulse"
+                      : "bg-[#dc2626] animate-pulse"
+                  }`}
+                />
+                <span>
+                  {storageInfo.isPersistent && storageInfo.dbConnected !== false
+                    ? "DB"
+                    : "Offline"}
+                </span>
+              </button>
+            )}
+
             {isAdmin && (
               <button
                 type="button"
@@ -1758,6 +1991,29 @@ export default function TaskBoardApp() {
           </nav>
         </div>
       </header>
+
+      {/* Live Database Disconnected Alert Banner */}
+      {storageInfo && (storageInfo.dbConnected === false || !storageInfo.isPersistent) && (
+        <div className="bg-[#ffe1e5] border-b border-[#f5c2c7] text-[#9c0006]">
+          <div className="max-w-[1600px] mx-auto px-4 sm:px-6 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[12.5px]">
+            <div className="flex items-center gap-2 font-medium">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#dc2626] shrink-0 animate-pulse" />
+              <span>
+                <strong className="font-bold">Database Not Connected — Changes may not be storing.</strong>{" "}
+                {storageInfo.error || storageInfo.providerLabel}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={checkingDb}
+              onClick={() => checkLiveDbHealth()}
+              className="self-start sm:self-auto px-3 py-1 rounded-md bg-[#9c0006] hover:bg-[#7f0005] text-white text-[11.5px] font-bold disabled:opacity-50 cursor-pointer shrink-0"
+            >
+              {checkingDb ? "Checking..." : "Retry Check"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Content */}
       <main className="max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-6 flex-1">
@@ -2852,6 +3108,10 @@ export default function TaskBoardApp() {
             memberIdMap={memberIdMap}
             activityLog={activityLog}
             storageInfo={storageInfo}
+            checkingDb={checkingDb}
+            testingDbWrite={testingDbWrite}
+            onCheckDbHealth={checkLiveDbHealth}
+            onTestDbWrite={handleTestDbWrite}
             apiFetch={apiFetch}
             onRequestAdminAccess={handleRequestAdminAccess}
             onAdminAction={async (payload) => {

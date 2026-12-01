@@ -709,6 +709,246 @@ export function sanitizeUser(u: UserAccount): SafeUserAccount {
   return safe;
 }
 
+export async function checkDbHealth(): Promise<StorageInfo> {
+  const start = Date.now();
+  const checkedAt = new Date().toISOString();
+  const baseInfo = getStorageInfo();
+
+  if (baseInfo.mode === "postgres") {
+    const connStr = getPostgresConnectionString()!;
+    try {
+      const lastSavedAt = await withPgRetry(async () => {
+        const pool = getPgPool(connStr);
+        await ensurePgTable(pool);
+        const res = await pool.query<{
+          updated_at: Date | string | null;
+          has_tasks: boolean;
+        }>(
+          "SELECT updated_at, (data ? 'tasks') AS has_tasks FROM cap_taskboard_state WHERE id = 'main' LIMIT 1"
+        );
+        if (!res.rows || res.rows.length === 0) {
+          const seed = normalizeDb(readFromDisk() || createInitialDatabase(), true);
+          const bootstrapped = await bootstrapPostgresIfEmpty(seed);
+          return bootstrapped.updatedAt;
+        }
+        return toIsoString(res.rows[0].updated_at);
+      }, 2);
+
+      return {
+        ...baseInfo,
+        dbConnected: true,
+        lastSavedAt,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Database connection failed.";
+      return {
+        ...baseInfo,
+        dbConnected: false,
+        lastSavedAt: null,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: msg,
+      };
+    }
+  }
+
+  if (baseInfo.mode === "redis") {
+    try {
+      await readFromVercelKV();
+      return {
+        ...baseInfo,
+        dbConnected: true,
+        lastSavedAt: null,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Redis connection failed.";
+      return {
+        ...baseInfo,
+        dbConnected: false,
+        lastSavedAt: null,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: msg,
+      };
+    }
+  }
+
+  return {
+    ...baseInfo,
+    dbConnected: !process.env.VERCEL,
+    lastSavedAt: null,
+    checkedAt,
+    latencyMs: Date.now() - start,
+    error: process.env.VERCEL ? "No cloud database configured on Vercel." : null,
+  };
+}
+
+export async function testDbWrite(): Promise<StorageInfo> {
+  const start = Date.now();
+  const checkedAt = new Date().toISOString();
+  const baseInfo = getStorageInfo();
+
+  if (baseInfo.mode === "postgres") {
+    const connStr = getPostgresConnectionString()!;
+    try {
+      const lastSavedAt = await withPgRetry(async () => {
+        const pool = getPgPool(connStr);
+        await ensurePgTable(pool);
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const existing = await client.query<{ id: string }>(
+            "SELECT id FROM cap_taskboard_state WHERE id = 'main' FOR UPDATE"
+          );
+          if (!existing.rows || existing.rows.length === 0) {
+            const seed = normalizeDb(readFromDisk() || createInitialDatabase(), true);
+            await client.query(
+              `INSERT INTO cap_taskboard_state (id, data, updated_at)
+               VALUES ('main', $1::jsonb, NOW())
+               ON CONFLICT (id) DO NOTHING`,
+              [JSON.stringify(seed)]
+            );
+          }
+          const res = await client.query<{ updated_at: Date | string | null }>(
+            "UPDATE cap_taskboard_state SET updated_at = NOW() WHERE id = 'main' RETURNING updated_at"
+          );
+          const updatedAt = toIsoString(res.rows?.[0]?.updated_at);
+          if (!updatedAt) {
+            throw new Error("Database write verification did not return a timestamp.");
+          }
+          await client.query("COMMIT");
+          return updatedAt;
+        } catch (err) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            // ignore rollback error
+          }
+          throw err;
+        } finally {
+          client.release();
+        }
+      }, 2);
+
+      return {
+        ...baseInfo,
+        dbConnected: true,
+        lastSavedAt,
+        writeVerifiedAt: checkedAt,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Database write check failed.";
+      return {
+        ...baseInfo,
+        dbConnected: false,
+        lastSavedAt: null,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: msg,
+      };
+    }
+  }
+
+  if (baseInfo.mode === "redis") {
+    const creds = getRedisCredentials()!;
+    try {
+      const setRes = await fetch(creds.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(["SET", "cap_taskboard_heartbeat", checkedAt]),
+        cache: "no-store",
+      });
+      if (!setRes.ok) {
+        throw new Error(`Redis write check failed (${setRes.status}): ${await setRes.text()}`);
+      }
+      const getRes = await fetch(creds.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(["GET", "cap_taskboard_heartbeat"]),
+        cache: "no-store",
+      });
+      if (!getRes.ok) {
+        throw new Error(`Redis read-back check failed (${getRes.status}): ${await getRes.text()}`);
+      }
+      const getJson = (await getRes.json()) as { result?: unknown };
+      if (getJson.result !== checkedAt) {
+        throw new Error("Redis read-back verification mismatch.");
+      }
+      return {
+        ...baseInfo,
+        dbConnected: true,
+        lastSavedAt: checkedAt,
+        writeVerifiedAt: checkedAt,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Redis write verification failed.";
+      return {
+        ...baseInfo,
+        dbConnected: false,
+        lastSavedAt: null,
+        checkedAt,
+        latencyMs: Date.now() - start,
+        error: msg,
+      };
+    }
+  }
+
+  if (process.env.VERCEL) {
+    return {
+      ...baseInfo,
+      dbConnected: false,
+      lastSavedAt: null,
+      checkedAt,
+      latencyMs: Date.now() - start,
+      error: "Not connected to a persistent cloud database.",
+    };
+  }
+
+  try {
+    if (!fs.existsSync(LOCAL_DATA_DIR)) {
+      fs.mkdirSync(LOCAL_DATA_DIR, { recursive: true });
+    }
+    fs.accessSync(LOCAL_DATA_DIR, fs.constants.W_OK);
+    return {
+      ...baseInfo,
+      dbConnected: true,
+      lastSavedAt: checkedAt,
+      writeVerifiedAt: checkedAt,
+      checkedAt,
+      latencyMs: Date.now() - start,
+      error: null,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Local data directory is not writable.";
+    return {
+      ...baseInfo,
+      dbConnected: false,
+      lastSavedAt: null,
+      checkedAt,
+      latencyMs: Date.now() - start,
+      error: msg,
+    };
+  }
+}
+
 export function appendActivity(
   db: DatabaseSchema,
   entry: Omit<ActivityLogEntry, "id" | "timestamp">
