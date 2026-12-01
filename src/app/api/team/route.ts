@@ -1,27 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { getCurrentUser, isApprovedAdmin } from "@/lib/auth";
-import { appendActivity, extractAndSyncRequestData, getDb, saveDb } from "@/lib/db";
+import { appendActivity, getDb, NO_STORE_HEADERS, saveDb } from "@/lib/db";
 import { TeamMember, UserAccount } from "@/lib/types";
 
 export async function POST(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins can manage the Team roster." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
   const body = await request.json();
   const name = (body.name || "").trim();
   if (!name) {
-    return NextResponse.json({ error: "Team member name is required." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Team member name is required." },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
   }
 
+  const db = await getDb();
   if (db.team.some((m) => m.name.trim().toLowerCase() === name.toLowerCase())) {
     return NextResponse.json(
       { error: "A team member with this name already exists." },
@@ -88,22 +89,23 @@ export async function POST(request: NextRequest) {
   });
 
   await saveDb(db);
-  return NextResponse.json({ team: db.team, activityLog: db.activityLog });
+  return NextResponse.json(
+    { team: db.team, activityLog: db.activityLog },
+    { headers: NO_STORE_HEADERS }
+  );
 }
 
 export async function PUT(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins can update Team settings." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
   const body = await request.json();
+  const db = await getDb();
 
   if (typeof body.estimateBuffer === "number") {
     db.estimateBuffer = Math.max(0, Math.min(2, body.estimateBuffer));
@@ -115,16 +117,22 @@ export async function PUT(request: NextRequest) {
       category: "TEAM",
     });
     await saveDb(db);
-    return NextResponse.json({
-      estimateBuffer: db.estimateBuffer,
-      team: db.team,
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        estimateBuffer: db.estimateBuffer,
+        team: db.team,
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   const idx = db.team.findIndex((m) => m.id === body.id);
   if (idx === -1) {
-    return NextResponse.json({ error: "Team member not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Team member not found." },
+      { status: 404, headers: NO_STORE_HEADERS }
+    );
   }
 
   const oldName = db.team[idx].name;
@@ -176,30 +184,34 @@ export async function PUT(request: NextRequest) {
   });
 
   await saveDb(db);
-  return NextResponse.json({
-    team: db.team,
-    tasks: db.tasks,
-    activityLog: db.activityLog,
-  });
+  return NextResponse.json(
+    {
+      team: db.team,
+      tasks: db.tasks,
+      activityLog: db.activityLog,
+    },
+    { headers: NO_STORE_HEADERS }
+  );
 }
 
 export async function DELETE(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins can remove Team members." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
   const { searchParams } = new URL(request.url);
   const id = searchParams.get("id");
+  const db = await getDb();
   const target = db.team.find((m) => m.id === id);
   if (!target) {
-    return NextResponse.json({ error: "Team member not found." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Team member not found." },
+      { status: 404, headers: NO_STORE_HEADERS }
+    );
   }
 
   db.team = db.team.filter((m) => m.id !== id);
@@ -212,5 +224,8 @@ export async function DELETE(request: NextRequest) {
   });
 
   await saveDb(db);
-  return NextResponse.json({ team: db.team, activityLog: db.activityLog });
+  return NextResponse.json(
+    { team: db.team, activityLog: db.activityLog },
+    { headers: NO_STORE_HEADERS }
+  );
 }

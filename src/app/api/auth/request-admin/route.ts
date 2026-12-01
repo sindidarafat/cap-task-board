@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, SESSION_COOKIE_NAME, signSessionToken } from "@/lib/auth";
-import { appendActivity, getDb, sanitizeUser, saveDb } from "@/lib/db";
+import { appendActivity, getDb, NO_STORE_HEADERS, sanitizeUser, saveDb } from "@/lib/db";
 
 export async function POST(request: NextRequest) {
   const currentUser = await getCurrentUser(request);
@@ -36,12 +36,15 @@ export async function POST(request: NextRequest) {
 
   const safeUser = sanitizeUser(userRecord);
   const token = signSessionToken(safeUser);
-  const response = NextResponse.json({
-    user: safeUser,
-    token,
-    userRecord,
-    message: "Your request for Admin access has been sent to the Admin Room for approval.",
-  });
+  const response = NextResponse.json(
+    {
+      user: safeUser,
+      token,
+      userRecord,
+      message: "Your request for Admin access has been sent to the Admin Room for approval.",
+    },
+    { headers: NO_STORE_HEADERS }
+  );
 
   response.cookies.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,

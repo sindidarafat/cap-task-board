@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { ClientRecord, Priority, TaskRecord, TaskStatus, TeamMember } from "@/lib/types";
+import { ClientRecord, Priority, TaskRecord, TaskStatus, TeamMember, WorkType } from "@/lib/types";
 
 const STATUS_OPTIONS: TaskStatus[] = [
   "Not started",
@@ -22,6 +22,13 @@ interface TaskFormModalProps {
   referenceDate: string;
   onClose: () => void;
   onSave: (taskData: Partial<TaskRecord>) => Promise<void>;
+  onAddClient?: (client: {
+    name: string;
+    type: WorkType;
+    accountLead?: string;
+    accountStatus?: "Active" | "Completed" | "Paused" | "Lost";
+    notes?: string;
+  }) => Promise<ClientRecord | null>;
 }
 
 export default function TaskFormModal({
@@ -31,6 +38,7 @@ export default function TaskFormModal({
   referenceDate,
   onClose,
   onSave,
+  onAddClient,
 }: TaskFormModalProps) {
   const isEditing = Boolean(initialTask);
 
@@ -63,7 +71,23 @@ export default function TaskFormModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
+  // Inline "+ Add client..." state
+  const [isAddingClient, setIsAddingClient] = useState(false);
+  const [newClientName, setNewClientName] = useState("");
+  const [newClientType, setNewClientType] = useState<WorkType>("Client");
+  const [addingClientBusy, setAddingClientBusy] = useState(false);
+  const [clientAddError, setClientAddError] = useState("");
+
   const handleClientChange = (clientName: string) => {
+    if (clientName === "__ADD_NEW_CLIENT__") {
+      setIsAddingClient(true);
+      setNewClientName("");
+      setNewClientType("Client");
+      setClientAddError("");
+      return;
+    }
+    setIsAddingClient(false);
+    setClientAddError("");
     const matched = clients.find(
       (c) => c.name.trim().toLowerCase() === clientName.trim().toLowerCase()
     );
@@ -72,6 +96,78 @@ export default function TaskFormModal({
       client: clientName,
       workType: matched ? matched.type : prev.workType,
     }));
+  };
+
+  const handleCreateInlineClient = async (): Promise<{ name: string; type: WorkType } | null> => {
+    const trimmed = newClientName.trim();
+    if (!trimmed) {
+      setClientAddError("Please enter a client name.");
+      return null;
+    }
+
+    const existing = clients.find(
+      (c) => c.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (existing) {
+      setFormData((prev) => ({
+        ...prev,
+        client: existing.name,
+        workType: existing.type,
+      }));
+      setIsAddingClient(false);
+      setNewClientName("");
+      setClientAddError("");
+      return { name: existing.name, type: existing.type };
+    }
+
+    if (!onAddClient) {
+      setFormData((prev) => ({
+        ...prev,
+        client: trimmed,
+        workType: newClientType,
+      }));
+      setIsAddingClient(false);
+      setNewClientName("");
+      setClientAddError("");
+      return { name: trimmed, type: newClientType };
+    }
+
+    setAddingClientBusy(true);
+    setClientAddError("");
+    try {
+      const created = await onAddClient({
+        name: trimmed,
+        type: newClientType,
+        accountStatus: "Active",
+      });
+      const resolvedName = created?.name || trimmed;
+      const resolvedType = created?.type || newClientType;
+      setFormData((prev) => ({
+        ...prev,
+        client: resolvedName,
+        workType: resolvedType,
+      }));
+      setIsAddingClient(false);
+      setNewClientName("");
+      return { name: resolvedName, type: resolvedType };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to add client.";
+      // If another user/tab already added the same client, reuse it gracefully
+      if (msg.toLowerCase().includes("already exists")) {
+        setFormData((prev) => ({
+          ...prev,
+          client: trimmed,
+          workType: newClientType,
+        }));
+        setIsAddingClient(false);
+        setNewClientName("");
+        return { name: trimmed, type: newClientType };
+      }
+      setClientAddError(msg);
+      return null;
+    } finally {
+      setAddingClientBusy(false);
+    }
   };
 
   const handleOwnerChange = (ownerName: string) => {
@@ -94,7 +190,20 @@ export default function TaskFormModal({
     setError("");
     setSaving(true);
     try {
-      await onSave(formData);
+      let payloadToSave = { ...formData };
+      if (isAddingClient && newClientName.trim()) {
+        const resolved = await handleCreateInlineClient();
+        if (!resolved) {
+          setSaving(false);
+          return;
+        }
+        payloadToSave = {
+          ...payloadToSave,
+          client: resolved.name,
+          workType: resolved.type,
+        };
+      }
+      await onSave(payloadToSave);
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to save task.");
@@ -150,7 +259,7 @@ export default function TaskFormModal({
             <div>
               <label className={labelClass}>Client / prospect</label>
               <select
-                value={formData.client || ""}
+                value={isAddingClient ? "__ADD_NEW_CLIENT__" : formData.client || ""}
                 onChange={(e) => handleClientChange(e.target.value)}
                 className={inputClass}
               >
@@ -160,7 +269,76 @@ export default function TaskFormModal({
                     {c.name} ({c.type})
                   </option>
                 ))}
+                {formData.client &&
+                  !clients.some(
+                    (c) =>
+                      c.name.trim().toLowerCase() ===
+                      String(formData.client || "").trim().toLowerCase()
+                  ) && (
+                    <option value={formData.client}>{formData.client}</option>
+                  )}
+                <option value="__ADD_NEW_CLIENT__">+ Add client...</option>
               </select>
+
+              {isAddingClient && (
+                <div className="mt-2 p-2.5 rounded-lg border border-[#c5d0ea] bg-[#f4f7fc] space-y-2">
+                  <div className="text-[11.5px] font-semibold text-[#1f2d5a]">
+                    New client / prospect
+                  </div>
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder="Enter new client name"
+                    value={newClientName}
+                    onChange={(e) => {
+                      setNewClientName(e.target.value);
+                      if (clientAddError) setClientAddError("");
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleCreateInlineClient();
+                      }
+                    }}
+                    className="w-full rounded-md border border-[#ccd1de] bg-white px-2.5 py-1.5 text-[13px] text-[#1e2330] focus:outline-none focus:border-[#1f2d5a]"
+                  />
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={newClientType}
+                      onChange={(e) => setNewClientType(e.target.value as WorkType)}
+                      className="rounded-md border border-[#ccd1de] bg-white px-2 py-1.5 text-[12.5px] font-medium text-[#1e2330] focus:outline-none focus:border-[#1f2d5a]"
+                    >
+                      <option value="Client">Client</option>
+                      <option value="Pitch">Pitch</option>
+                      <option value="Internal">Internal</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={addingClientBusy}
+                      onClick={() => handleCreateInlineClient()}
+                      className="px-3 py-1.5 rounded-md bg-[#e8792b] hover:bg-[#d76a1e] text-white text-[12px] font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      {addingClientBusy ? "Adding..." : "Add"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddingClient(false);
+                        setNewClientName("");
+                        setClientAddError("");
+                      }}
+                      className="px-2.5 py-1.5 rounded-md border border-[#ccd1de] bg-white text-[#3b4254] text-[12px] font-semibold hover:border-[#1f2d5a] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {clientAddError && (
+                    <div className="text-[11.5px] font-medium text-[#9c0006]">
+                      {clientAddError}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

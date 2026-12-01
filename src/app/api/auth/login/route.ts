@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { getDb, sanitizeUser, saveDb, syncClientUsersToDb } from "@/lib/db";
+import { getDb, NO_STORE_HEADERS, sanitizeUser, saveDb } from "@/lib/db";
 import { SESSION_COOKIE_NAME, signSessionToken } from "@/lib/auth";
 import { UserAccount } from "@/lib/types";
 
@@ -13,19 +13,18 @@ export async function POST(request: NextRequest) {
     const password = body.password || "";
     const clientPasswordHash = typeof body.clientPasswordHash === "string" ? body.clientPasswordHash : "";
     const clientUser = body.clientUser as Partial<UserAccount> | undefined;
-    const clientUsers = Array.isArray(body.clientUsers) ? body.clientUsers : undefined;
 
     if (!password) {
       return NextResponse.json(
         { error: "Password is required." },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
     if (!email && !userId && !name) {
       return NextResponse.json(
         { error: "User identity (ID, email, or name) is required." },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -34,20 +33,6 @@ export async function POST(request: NextRequest) {
     }
 
     const db = await getDb();
-
-    // 1. Sync any client-side user records from headers or body
-    const clientUsersHeader = request.headers.get("x-cap-client-users");
-    if (clientUsersHeader) {
-      try {
-        const parsed = JSON.parse(clientUsersHeader);
-        if (Array.isArray(parsed)) {
-          syncClientUsersToDb(db, parsed);
-        }
-      } catch {}
-    }
-    if (clientUsers && clientUsers.length > 0) {
-      syncClientUsersToDb(db, clientUsers);
-    }
 
     // 2. Lookup user
     let user = db.users.find((u) => {

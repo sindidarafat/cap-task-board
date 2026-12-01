@@ -128,6 +128,12 @@ export interface AppSettings {
   resendFromEmail?: string;
 }
 
+export interface StorageInfo {
+  mode: "postgres" | "redis" | "local";
+  isPersistent: boolean;
+  providerLabel: string;
+}
+
 export interface DatabaseSchema {
   tasks: TaskRecord[];
   clients: ClientRecord[];

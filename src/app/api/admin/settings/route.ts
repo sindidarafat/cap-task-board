@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, isApprovedAdmin } from "@/lib/auth";
-import { appendActivity, getDb, saveDb } from "@/lib/db";
+import { appendActivity, getDb, getStorageInfo, NO_STORE_HEADERS, saveDb } from "@/lib/db";
 import { getEmailConfig, sendEmail } from "@/lib/email";
 
 export async function GET(request: NextRequest) {
@@ -9,7 +9,7 @@ export async function GET(request: NextRequest) {
     if (!isApprovedAdmin(currentUser)) {
       return NextResponse.json(
         { error: "Forbidden: Only approved Administrators can view settings." },
-        { status: 403 }
+        { status: 403, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -28,18 +28,22 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    return NextResponse.json({
-      isConfigured: config.isConfigured,
-      hasEnvKey: Boolean(envKey),
-      hasDbKey: Boolean(dbKey),
-      maskedApiKey: maskedKey,
-      fromEmail: config.fromEmail,
-    });
+    return NextResponse.json(
+      {
+        isConfigured: config.isConfigured,
+        hasEnvKey: Boolean(envKey),
+        hasDbKey: Boolean(dbKey),
+        maskedApiKey: maskedKey,
+        fromEmail: config.fromEmail,
+        storage: getStorageInfo(),
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error("GET admin settings error:", err);
     return NextResponse.json(
       { error: "Internal server error fetching settings." },
-      { status: 500 }
+      { status: 500, headers: NO_STORE_HEADERS }
     );
   }
 }
@@ -95,13 +99,16 @@ export async function POST(request: NextRequest) {
             : "••••••••";
       }
 
-      return NextResponse.json({
-        success: true,
-        message: "Email settings saved successfully.",
-        isConfigured: config.isConfigured,
-        maskedApiKey: maskedKey,
-        fromEmail: config.fromEmail,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          message: "Email settings saved successfully.",
+          isConfigured: config.isConfigured,
+          maskedApiKey: maskedKey,
+          fromEmail: config.fromEmail,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     if (action === "test_email") {

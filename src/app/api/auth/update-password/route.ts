@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { appendActivity, getDb, sanitizeUser, saveDb, syncClientUsersToDb } from "@/lib/db";
+import { appendActivity, getDb, NO_STORE_HEADERS, sanitizeUser, saveDb } from "@/lib/db";
 import { getCurrentUser, SESSION_COOKIE_NAME, signSessionToken } from "@/lib/auth";
 
 export async function POST(request: NextRequest) {
@@ -14,29 +14,18 @@ export async function POST(request: NextRequest) {
     if (!currentUser && !targetUserId && !targetEmail) {
       return NextResponse.json(
         { error: "Authentication required to update password." },
-        { status: 401 }
+        { status: 401, headers: NO_STORE_HEADERS }
       );
     }
 
     if (!newPassword || newPassword.length < 4) {
       return NextResponse.json(
         { error: "New password must be at least 4 characters long." },
-        { status: 400 }
+        { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
     const db = await getDb();
-
-    // Sync any client users header
-    const clientUsersHeader = request.headers.get("x-cap-client-users");
-    if (clientUsersHeader) {
-      try {
-        const parsed = JSON.parse(clientUsersHeader);
-        if (Array.isArray(parsed)) {
-          syncClientUsersToDb(db, parsed);
-        }
-      } catch {}
-    }
     const user = db.users.find(
       (u) =>
         (targetUserId && u.id === targetUserId) ||

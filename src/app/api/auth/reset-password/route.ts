@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { appendActivity, getDb, saveDb, syncClientUsersToDb } from "@/lib/db";
+import { appendActivity, getDb, NO_STORE_HEADERS, saveDb } from "@/lib/db";
 import { sendPasswordResetEmail } from "@/lib/email";
 
 export async function POST(request: NextRequest) {
@@ -10,17 +10,6 @@ export async function POST(request: NextRequest) {
     const email = (body.email || "").trim().toLowerCase();
 
     const db = await getDb();
-
-    // Sync any client users header
-    const clientUsersHeader = request.headers.get("x-cap-client-users");
-    if (clientUsersHeader) {
-      try {
-        const parsed = JSON.parse(clientUsersHeader);
-        if (Array.isArray(parsed)) {
-          syncClientUsersToDb(db, parsed);
-        }
-      } catch {}
-    }
 
     let user = db.users.find(
       (u) =>

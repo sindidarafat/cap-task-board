@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { ActivityLogEntry, SafeUserAccount, TeamMember } from "@/lib/types";
+import { ActivityLogEntry, SafeUserAccount, StorageInfo, TeamMember } from "@/lib/types";
 
 interface AdminRoomViewProps {
   currentUser: SafeUserAccount;
@@ -10,6 +10,7 @@ interface AdminRoomViewProps {
   team?: TeamMember[];
   memberIdMap?: Record<string, string>;
   activityLog: ActivityLogEntry[];
+  storageInfo?: StorageInfo | null;
   onAdminAction: (payload: Record<string, unknown>) => Promise<void>;
   onRequestAdminAccess: () => Promise<void>;
   apiFetch?: (url: string, options?: RequestInit) => Promise<any>;
@@ -22,6 +23,7 @@ export default function AdminRoomView({
   team = [],
   memberIdMap = {},
   activityLog,
+  storageInfo = null,
   onAdminAction,
   onRequestAdminAccess,
   apiFetch,
@@ -47,10 +49,15 @@ export default function AdminRoomView({
     hasEnvKey: boolean;
     hasDbKey: boolean;
   } | null>(null);
+  const [liveStorageInfo, setLiveStorageInfo] = useState<StorageInfo | null>(storageInfo);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [fromEmailInput, setFromEmailInput] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
   const [testingEmail, setTestingEmail] = useState(false);
+
+  useEffect(() => {
+    if (storageInfo) setLiveStorageInfo(storageInfo);
+  }, [storageInfo]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -61,6 +68,9 @@ export default function AdminRoomView({
         if (data) {
           setEmailConfig(data);
           setFromEmailInput(data.fromEmail || "CAP Task Board <onboarding@resend.dev>");
+          if (data.storage) {
+            setLiveStorageInfo(data.storage);
+          }
         }
       } catch {
         // ignore fetch error
@@ -502,6 +512,61 @@ export default function AdminRoomView({
           </div>
         </div>
       </div>
+
+      {/* Database & Multi-Device Sync Status */}
+      {isAdmin && (
+        <div className="bg-white rounded-lg border border-[#dce1ec] shadow-xs overflow-hidden">
+          <div className="px-5 py-3.5 bg-[#1f2d5a] text-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <h3 className="text-[13.5px] font-bold">
+                Database & Multi-Device Sync
+              </h3>
+              <p className="text-[11.5px] text-white/80">
+                Shared cloud database status across all PCs, laptops, and mobile phones.
+              </p>
+            </div>
+            <div>
+              {liveStorageInfo?.isPersistent ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#dcfce7] text-[#15803d]">
+                  <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
+                  Connected: {liveStorageInfo.providerLabel} — All PCs &amp; phones stay synced
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#fef3c7] text-[#92400e]">
+                  <span className="w-2 h-2 rounded-full bg-[#f59e0b]" />
+                  {liveStorageInfo?.providerLabel || "Temporary Server Memory (No Cloud DB Connected)"}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="p-4 sm:p-5 bg-[#fbfcfe] text-[13px] text-[#2d3446]">
+            {liveStorageInfo?.isPersistent ? (
+              <div className="flex items-start gap-2.5 text-[#166534]">
+                <span className="font-bold">✓</span>
+                <p>
+                  Cloud database <span className="font-semibold">{liveStorageInfo.providerLabel}</span> is active.
+                  Every task, client, team update, and account change saves directly to shared storage so all PCs, laptops, and phones stay in sync.
+                </p>
+              </div>
+            ) : (
+              <div className="p-3.5 rounded-lg bg-[#fffbeb] border border-[#fde68a] text-[#92400e] space-y-1.5">
+                <div className="font-bold text-[13px]">
+                  Action needed for multi-device saving on Vercel
+                </div>
+                <p className="text-[12.5px] leading-relaxed">
+                  Changes are currently saved only in temporary server memory and will not sync reliably across different PCs, laptops, or phones on Vercel until a free{" "}
+                  <span className="font-semibold">Upstash Redis</span> or{" "}
+                  <span className="font-semibold">Neon Postgres</span> store is connected.
+                </p>
+                <p className="text-[12px] font-medium text-[#78350f]">
+                  Setup: Open <span className="font-semibold">Vercel Dashboard → Storage → Create Database → Connect to Project</span>, then click <span className="font-semibold">Redeploy</span>.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Email & Resend Notification Settings */}
       {isAdmin && (

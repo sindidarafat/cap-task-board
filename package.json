@@ -13,6 +13,7 @@
     "bcryptjs": "^3.0.3",
     "next": "16.4.6",
     "next-auth": "^4.24.15",
+    "pg": "^8.23.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "resend": "^6.38.1"
@@ -21,6 +22,7 @@
     "@tailwindcss/turbopack": "4.3.3",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^20",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",

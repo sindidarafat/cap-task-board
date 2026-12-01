@@ -1,22 +1,48 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, isApprovedAdmin } from "@/lib/auth";
-import { appendActivity, extractAndSyncRequestData, getDb, saveDb } from "@/lib/db";
+import { appendActivity, getDb, NO_STORE_HEADERS, saveDb } from "@/lib/db";
 import { getTodayDateStr } from "@/lib/formulas";
-import { TaskRecord } from "@/lib/types";
+import { ClientRecord, DatabaseSchema, TaskRecord, WorkType } from "@/lib/types";
+
+function ensureClientExists(
+  db: DatabaseSchema,
+  clientName: string,
+  workType?: WorkType
+): ClientRecord | undefined {
+  const cleanName = clientName.trim();
+  if (!cleanName) return undefined;
+
+  const existing = db.clients.find(
+    (c) => c.name.trim().toLowerCase() === cleanName.toLowerCase()
+  );
+  if (existing) return existing;
+
+  const clientType: ClientRecord["type"] =
+    workType === "Pitch" || workType === "Internal" ? workType : "Client";
+
+  const newClient: ClientRecord = {
+    id: `C-${String(db.clients.length + 1).padStart(3, "0")}-${Date.now().toString().slice(-3)}`,
+    name: cleanName,
+    type: clientType,
+    accountLead: "",
+    accountStatus: "Active",
+    notes: "Added via Task form",
+  };
+  db.clients.push(newClient);
+  return newClient;
+}
 
 export async function POST(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins can add tasks." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
   const body = await request.json();
+  const db = await getDb();
 
   // Generate next T-XXX ID from all existing tasks
   const maxNum = db.tasks.reduce((max, t) => {
@@ -26,10 +52,9 @@ export async function POST(request: NextRequest) {
   const nextId = `T-${String(maxNum + 1).padStart(3, "0")}`;
   const now = new Date().toISOString();
 
-  // Auto-resolve workType from client and team from owner if not provided
-  const matchedClient = db.clients.find(
-    (c) => c.name.trim().toLowerCase() === (body.client || "").trim().toLowerCase()
-  );
+  // Auto-resolve or create client, and resolve team from owner
+  const clientName = (body.client || "").trim();
+  const matchedClient = ensureClientExists(db, clientName, body.workType || "Client");
   const matchedMember = db.team.find(
     (m) => m.name.trim().toLowerCase() === (body.owner || "").trim().toLowerCase()
   );
@@ -37,7 +62,7 @@ export async function POST(request: NextRequest) {
   const newTask: TaskRecord = {
     id: nextId,
     dateAdded: body.dateAdded || getTodayDateStr(),
-    client: (body.client || "").trim(),
+    client: matchedClient ? matchedClient.name : clientName,
     workType: body.workType || matchedClient?.type || "Client",
     task: (body.task || "").trim(),
     brief: body.brief || "",
@@ -73,11 +98,10 @@ export async function POST(request: NextRequest) {
   if (!newTask.task) {
     return NextResponse.json(
       { error: "Task / Deliverable title is required." },
-      { status: 400 }
+      { status: 400, headers: NO_STORE_HEADERS }
     );
   }
 
-  // Remove nextId from deletedTaskIds if previously registered
   if (db.deletedTaskIds) {
     db.deletedTaskIds = db.deletedTaskIds.filter((id) => id !== nextId);
   }
@@ -93,75 +117,48 @@ export async function POST(request: NextRequest) {
   });
 
   await saveDb(db);
-  return NextResponse.json({ task: newTask, tasks: db.tasks, activityLog: db.activityLog });
+  return NextResponse.json(
+    {
+      task: newTask,
+      tasks: db.tasks,
+      clients: db.clients,
+      activityLog: db.activityLog,
+    },
+    { headers: NO_STORE_HEADERS }
+  );
 }
 
 export async function PUT(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins can edit tasks." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
   const body = await request.json();
+  const db = await getDb();
   const now = new Date().toISOString();
 
-  let index = db.tasks.findIndex((t) => t.id === body.id);
+  const index = db.tasks.findIndex((t) => t.id === body.id);
   if (index === -1) {
-    // If task was created on client or another lambda and missing in this lambda's memory, re-hydrate
-    if (body.id && (body.task || body.client)) {
-      db.tasks.push({
-        id: body.id,
-        dateAdded: body.dateAdded || getTodayDateStr(),
-        client: (body.client || "").trim(),
-        workType: body.workType || "Client",
-        task: (body.task || "").trim() || "Untitled Task",
-        brief: body.brief || "",
-        owner: (body.owner || "").trim(),
-        team: body.team || "",
-        reviewer: (body.reviewer || "").trim(),
-        priority: body.priority || "High",
-        startDate: body.startDate || getTodayDateStr(),
-        internalDeadline: body.internalDeadline || "",
-        clientDeadline: body.clientDeadline || "",
-        estHours:
-          body.estHours !== undefined && body.estHours !== null && body.estHours !== ""
-            ? Number(body.estHours)
-            : null,
-        status: body.status || "Not started",
-        blockedBy: body.blockedBy || "",
-        blockedSince: body.blockedSince || "",
-        deliveredOn: body.deliveredOn || "",
-        completedOn: body.completedOn || "",
-        actualHours:
-          body.actualHours !== undefined && body.actualHours !== null && body.actualHours !== ""
-            ? Number(body.actualHours)
-            : null,
-        revisions:
-          body.revisions !== undefined && body.revisions !== null && body.revisions !== ""
-            ? Number(body.revisions)
-            : null,
-        firstRoundApproved: body.firstRoundApproved || "",
-        notes: body.notes || "",
-        updatedAt: now,
-      });
-      index = db.tasks.length - 1;
-    } else {
-      return NextResponse.json({ error: "Task not found." }, { status: 404 });
-    }
+    return NextResponse.json(
+      { error: "Task not found. Please refresh the board and try again." },
+      { status: 404, headers: NO_STORE_HEADERS }
+    );
   }
 
   const existing = db.tasks[index];
-  const updatedClient = body.client !== undefined ? body.client : existing.client;
-  const updatedOwner = body.owner !== undefined ? body.owner : existing.owner;
+  const updatedClient =
+    body.client !== undefined ? String(body.client).trim() : existing.client;
+  const updatedOwner =
+    body.owner !== undefined ? String(body.owner).trim() : existing.owner;
 
-  const matchedClient = db.clients.find(
-    (c) => c.name.trim().toLowerCase() === updatedClient.trim().toLowerCase()
+  const matchedClient = ensureClientExists(
+    db,
+    updatedClient,
+    body.workType ?? existing.workType
   );
   const matchedMember = db.team.find(
     (m) => m.name.trim().toLowerCase() === updatedOwner.trim().toLowerCase()
@@ -170,6 +167,8 @@ export async function PUT(request: NextRequest) {
   const updated: TaskRecord = {
     ...existing,
     ...body,
+    client: matchedClient ? matchedClient.name : updatedClient,
+    owner: updatedOwner,
     workType: matchedClient ? matchedClient.type : body.workType ?? existing.workType,
     team: matchedMember ? matchedMember.team : body.team ?? existing.team,
     estHours:
@@ -214,7 +213,6 @@ export async function PUT(request: NextRequest) {
     updated.blockedSince = "";
   }
 
-  // Remove from deletedTaskIds if present
   if (db.deletedTaskIds) {
     db.deletedTaskIds = db.deletedTaskIds.filter((id) => id !== updated.id);
   }
@@ -230,28 +228,44 @@ export async function PUT(request: NextRequest) {
   });
 
   await saveDb(db);
-  return NextResponse.json({ task: updated, tasks: db.tasks, activityLog: db.activityLog });
+  return NextResponse.json(
+    {
+      task: updated,
+      tasks: db.tasks,
+      clients: db.clients,
+      activityLog: db.activityLog,
+    },
+    { headers: NO_STORE_HEADERS }
+  );
 }
 
 export async function DELETE(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins can delete tasks." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
   const { searchParams } = new URL(request.url);
   const id = searchParams.get("id");
   if (!id) {
-    return NextResponse.json({ error: "Task ID is required." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Task ID is required." },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
   }
 
+  const db = await getDb();
   const target = db.tasks.find((t) => t.id === id);
+  if (!target) {
+    return NextResponse.json(
+      { error: "Task not found." },
+      { status: 404, headers: NO_STORE_HEADERS }
+    );
+  }
+
   db.tasks = db.tasks.filter((t) => t.id !== id);
 
   if (!db.deletedTaskIds) db.deletedTaskIds = [];
@@ -263,12 +277,13 @@ export async function DELETE(request: NextRequest) {
     actorName: user!.name,
     actorEmail: user!.email,
     action: `Deleted Task ${id}`,
-    details: target
-      ? `Removed "${target.task}" (${target.client}) from Task Log.`
-      : `Removed task ${id} from Task Log.`,
+    details: `Removed "${target.task}" (${target.client}) from Task Log.`,
     category: "TASK",
   });
 
   await saveDb(db);
-  return NextResponse.json({ tasks: db.tasks, activityLog: db.activityLog, deletedId: id });
+  return NextResponse.json(
+    { tasks: db.tasks, activityLog: db.activityLog, deletedId: id },
+    { headers: NO_STORE_HEADERS }
+  );
 }

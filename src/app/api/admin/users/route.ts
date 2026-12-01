@@ -1,18 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { getCurrentUser, isApprovedAdmin } from "@/lib/auth";
-import { appendActivity, extractAndSyncRequestData, getDb, sanitizeUser, saveDb } from "@/lib/db";
+import { appendActivity, getDb, NO_STORE_HEADERS, sanitizeUser, saveDb } from "@/lib/db";
 import { UserAccount } from "@/lib/types";
 
 export async function POST(request: NextRequest) {
-  const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const currentUser = await getCurrentUser(request);
   if (!isApprovedAdmin(currentUser)) {
     return NextResponse.json(
       { error: "Forbidden: Only approved Admins in the Admin Room can manage accounts." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
@@ -20,6 +17,7 @@ export async function POST(request: NextRequest) {
   const action = body.action as string;
   const targetUserId = body.userId as string | undefined;
 
+  const db = await getDb();
   const now = new Date().toISOString();
 
   if (action === "approve_admin" || action === "promote_to_admin") {
@@ -45,10 +43,13 @@ export async function POST(request: NextRequest) {
     });
 
     await saveDb(db);
-    return NextResponse.json({
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   if (action === "reject_admin") {
@@ -69,10 +70,13 @@ export async function POST(request: NextRequest) {
     });
 
     await saveDb(db);
-    return NextResponse.json({
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   if (action === "demote_to_member") {
@@ -105,10 +109,13 @@ export async function POST(request: NextRequest) {
     });
 
     await saveDb(db);
-    return NextResponse.json({
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   if (action === "create_user") {
@@ -204,10 +211,13 @@ export async function POST(request: NextRequest) {
     });
 
     await saveDb(db);
-    return NextResponse.json({
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   if (action === "reset_password") {
@@ -231,10 +241,13 @@ export async function POST(request: NextRequest) {
       category: "ADMIN_ROOM",
     });
     await saveDb(db);
-    return NextResponse.json({
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   if (action === "delete_user") {
@@ -261,10 +274,13 @@ export async function POST(request: NextRequest) {
     });
 
     await saveDb(db);
-    return NextResponse.json({
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   return NextResponse.json({ error: "Invalid Admin Room action." }, { status: 400 });

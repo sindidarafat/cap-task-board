@@ -1,15 +1,17 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityLogEntry,
   ClientRecord,
   ComputedTask,
   Priority,
   SafeUserAccount,
+  StorageInfo,
   TaskRecord,
   TaskStatus,
   TeamMember,
+  WorkType,
 } from "@/lib/types";
 import {
   computeClients,
@@ -206,72 +208,6 @@ function saveLocalUserRecord(userRecord: Record<string, unknown>): void {
   } catch {}
 }
 
-function getLocalTaskRecords(): TaskRecord[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem("cap_board_tasks");
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalTaskRecord(task: TaskRecord): void {
-  if (typeof window === "undefined" || !task || !task.id) return;
-  try {
-    const raw = window.localStorage.getItem("cap_board_tasks");
-    const list: TaskRecord[] = raw ? JSON.parse(raw) : [];
-    const idx = list.findIndex((t) => t.id === task.id);
-    const enriched: TaskRecord = {
-      ...task,
-      updatedAt: task.updatedAt || new Date().toISOString(),
-    };
-    if (idx >= 0) {
-      list[idx] = { ...list[idx], ...enriched };
-    } else {
-      list.push(enriched);
-    }
-    window.localStorage.setItem("cap_board_tasks", JSON.stringify(list));
-  } catch {}
-}
-
-function saveAllLocalTasks(tasks: TaskRecord[]): void {
-  if (typeof window === "undefined" || !Array.isArray(tasks)) return;
-  try {
-    window.localStorage.setItem("cap_board_tasks", JSON.stringify(tasks));
-  } catch {}
-}
-
-function getDeletedTaskIds(): string[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem("cap_deleted_task_ids");
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function addDeletedTaskId(id: string): void {
-  if (typeof window === "undefined" || !id) return;
-  try {
-    const raw = window.localStorage.getItem("cap_deleted_task_ids");
-    const list: string[] = raw ? JSON.parse(raw) : [];
-    if (!list.includes(id)) {
-      list.push(id);
-      window.localStorage.setItem("cap_deleted_task_ids", JSON.stringify(list));
-    }
-    const rawTasks = window.localStorage.getItem("cap_board_tasks");
-    if (rawTasks) {
-      const tasks: TaskRecord[] = JSON.parse(rawTasks);
-      window.localStorage.setItem(
-        "cap_board_tasks",
-        JSON.stringify(tasks.filter((t) => t.id !== id))
-      );
-    }
-  } catch {}
-}
-
 export default function TaskBoardApp() {
   const [currentUser, setCurrentUser] = useState<SafeUserAccount | null>(() => {
     if (typeof window !== "undefined") {
@@ -291,21 +227,14 @@ export default function TaskBoardApp() {
 
   const [loading, setLoading] = useState(true);
 
-  // Initialize tasks immediately from localStorage so UI is instant and never flickers
-  const [tasks, setTasks] = useState<TaskRecord[]>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const local = getLocalTaskRecords();
-        if (local.length > 0) return local;
-      } catch {}
-    }
-    return [];
-  });
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [team, setTeam] = useState<TeamMember[]>([]);
   const [estimateBuffer, setEstimateBuffer] = useState<number>(0.2);
   const [users, setUsers] = useState<SafeUserAccount[]>([]);
   const [activityLog, setActivityLog] = useState<ActivityLogEntry[]>([]);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+  const lastFetchTimeRef = useRef<number>(0);
 
   const [referenceDate, setReferenceDate] = useState<string>("2026-11-15");
   const [activeTab, setActiveTab] = useState<ActiveTab>("today");
@@ -377,23 +306,9 @@ export default function TaskBoardApp() {
         headers.set("x-cap-token", savedToken);
       }
 
-      const localUsers = getLocalUserRecords();
-      if (localUsers.length > 0) {
-        headers.set("x-cap-client-users", JSON.stringify(localUsers));
-      }
-
-      const localTasks = getLocalTaskRecords();
-      if (localTasks.length > 0) {
-        headers.set("x-cap-client-tasks", JSON.stringify(localTasks));
-      }
-
-      const deletedIds = getDeletedTaskIds();
-      if (deletedIds.length > 0) {
-        headers.set("x-cap-client-deleted-tasks", JSON.stringify(deletedIds));
-      }
-
       const res = await fetch(url, {
         ...options,
+        cache: "no-store",
         headers,
       });
       const data = await res.json();
@@ -407,6 +322,7 @@ export default function TaskBoardApp() {
 
   const fetchBoard = useCallback(async () => {
     try {
+      lastFetchTimeRef.current = Date.now();
       const data = await apiFetch("/api/board");
       if (data.user) {
         setCurrentUser(data.user);
@@ -415,45 +331,7 @@ export default function TaskBoardApp() {
         }
       }
 
-      // Merge server tasks with client cached tasks so updates & additions are never lost
-      const deletedIds = new Set<string>([
-        ...getDeletedTaskIds(),
-        ...(Array.isArray(data.deletedTaskIds) ? data.deletedTaskIds : []),
-      ]);
-      const localTasks = getLocalTaskRecords();
-      const taskMap = new Map<string, TaskRecord>();
-
-      if (Array.isArray(data.tasks)) {
-        for (const t of data.tasks) {
-          if (!deletedIds.has(t.id)) {
-            taskMap.set(t.id, t);
-          }
-        }
-      }
-      for (const lt of localTasks) {
-        if (!deletedIds.has(lt.id)) {
-          const existing = taskMap.get(lt.id);
-          if (!existing) {
-            taskMap.set(lt.id, lt);
-          } else {
-            const ltTime = lt.updatedAt ? new Date(lt.updatedAt).getTime() : 0;
-            const exTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
-            if (ltTime > exTime) {
-              taskMap.set(lt.id, { ...existing, ...lt });
-            }
-          }
-        }
-      }
-
-      const mergedTasks = Array.from(taskMap.values()).sort((a, b) => {
-        const numA = parseInt((a.id.match(/^T-(\d+)$/) || [])[1] || "0", 10);
-        const numB = parseInt((b.id.match(/^T-(\d+)$/) || [])[1] || "0", 10);
-        return numA - numB;
-      });
-
-      setTasks(mergedTasks);
-      saveAllLocalTasks(mergedTasks);
-
+      setTasks(data.tasks || []);
       setClients(data.clients || []);
       setTeam(data.team || []);
       setEstimateBuffer(
@@ -461,19 +339,8 @@ export default function TaskBoardApp() {
       );
       setUsers(data.users || []);
       setActivityLog(data.activityLog || []);
-
-      // Cache all users & team in localStorage so offline or serverless cold starts never lose records
-      if (typeof window !== "undefined") {
-        if (Array.isArray(data.users)) {
-          for (const u of data.users) {
-            saveLocalUserRecord(u);
-          }
-        }
-        if (Array.isArray(data.team)) {
-          try {
-            window.localStorage.setItem("cap_cached_team", JSON.stringify(data.team));
-          } catch {}
-        }
+      if (data.storage) {
+        setStorageInfo(data.storage);
       }
     } catch (err) {
       console.error("Error loading board:", err);
@@ -483,8 +350,14 @@ export default function TaskBoardApp() {
   }, [apiFetch]);
 
   useEffect(() => {
-    // Set to today's present date on client load
+    // Set to today's present date on client load and clear legacy poisoned cache keys
     setReferenceDate(getTodayDateStr());
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem("cap_board_tasks");
+        window.localStorage.removeItem("cap_deleted_task_ids");
+      } catch {}
+    }
     const saved =
       typeof window !== "undefined"
         ? window.localStorage.getItem("cap_session_token")
@@ -494,6 +367,23 @@ export default function TaskBoardApp() {
     }
     fetchBoard();
   }, [fetchBoard]);
+
+  // Auto-sync when returning to tab or browser window so changes from other devices appear
+  useEffect(() => {
+    if (!currentUser) return;
+    const handleSyncCheck = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (showTaskModal || showUpdateInfoModal) return;
+      if (Date.now() - lastFetchTimeRef.current < 15000) return;
+      fetchBoard();
+    };
+    window.addEventListener("focus", handleSyncCheck);
+    document.addEventListener("visibilitychange", handleSyncCheck);
+    return () => {
+      window.removeEventListener("focus", handleSyncCheck);
+      document.removeEventListener("visibilitychange", handleSyncCheck);
+    };
+  }, [currentUser, showTaskModal, showUpdateInfoModal, fetchBoard]);
 
   const isAdmin = Boolean(
     currentUser &&
@@ -958,11 +848,8 @@ export default function TaskBoardApp() {
         method: "PUT",
         body: JSON.stringify(taskData),
       });
-      if (data.task) saveLocalTaskRecord(data.task);
-      if (Array.isArray(data.tasks)) {
-        setTasks(data.tasks);
-        saveAllLocalTasks(data.tasks);
-      }
+      if (Array.isArray(data.tasks)) setTasks(data.tasks);
+      if (Array.isArray(data.clients)) setClients(data.clients);
       if (data.activityLog) setActivityLog(data.activityLog);
       showToast(`Saved ${taskData.id}`);
     } else {
@@ -970,11 +857,8 @@ export default function TaskBoardApp() {
         method: "POST",
         body: JSON.stringify(taskData),
       });
-      if (data.task) saveLocalTaskRecord(data.task);
-      if (Array.isArray(data.tasks)) {
-        setTasks(data.tasks);
-        saveAllLocalTasks(data.tasks);
-      }
+      if (Array.isArray(data.tasks)) setTasks(data.tasks);
+      if (Array.isArray(data.clients)) setClients(data.clients);
       if (data.activityLog) setActivityLog(data.activityLog);
       showToast(`Added ${data.task.id}`);
     }
@@ -986,18 +870,12 @@ export default function TaskBoardApp() {
   ) => {
     if (!isAdmin) return;
     try {
-      const current = tasks.find((t) => t.id === taskId);
-      const payload = current ? { ...current, ...patch } : { id: taskId, ...patch };
-
       const data = await apiFetch("/api/tasks", {
         method: "PUT",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ id: taskId, ...patch }),
       });
-      if (data.task) saveLocalTaskRecord(data.task);
-      if (Array.isArray(data.tasks)) {
-        setTasks(data.tasks);
-        saveAllLocalTasks(data.tasks);
-      }
+      if (Array.isArray(data.tasks)) setTasks(data.tasks);
+      if (Array.isArray(data.clients)) setClients(data.clients);
       if (data.activityLog) setActivityLog(data.activityLog);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : "Update failed");
@@ -1007,19 +885,32 @@ export default function TaskBoardApp() {
   const handleDeleteTask = async (taskId: string) => {
     if (!isAdmin) return;
     try {
-      addDeletedTaskId(taskId);
       const data = await apiFetch(`/api/tasks?id=${encodeURIComponent(taskId)}`, {
         method: "DELETE",
       });
-      if (Array.isArray(data.tasks)) {
-        setTasks(data.tasks);
-        saveAllLocalTasks(data.tasks);
-      }
+      if (Array.isArray(data.tasks)) setTasks(data.tasks);
       if (data.activityLog) setActivityLog(data.activityLog);
       showToast(`Deleted ${taskId}`);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : "Delete failed");
     }
+  };
+
+  const handleQuickAddClient = async (c: {
+    name: string;
+    type: WorkType;
+    accountLead?: string;
+    accountStatus?: "Active" | "Completed" | "Paused" | "Lost";
+    notes?: string;
+  }): Promise<ClientRecord | null> => {
+    const data = await apiFetch("/api/clients", {
+      method: "POST",
+      body: JSON.stringify(c),
+    });
+    if (Array.isArray(data.clients)) setClients(data.clients);
+    if (Array.isArray(data.activityLog)) setActivityLog(data.activityLog);
+    showToast(`Added ${c.name}`);
+    return data.client || null;
   };
 
   const handleExportCSV = () => {
@@ -2960,6 +2851,7 @@ export default function TaskBoardApp() {
             team={team}
             memberIdMap={memberIdMap}
             activityLog={activityLog}
+            storageInfo={storageInfo}
             apiFetch={apiFetch}
             onRequestAdminAccess={handleRequestAdminAccess}
             onAdminAction={async (payload) => {
@@ -2992,6 +2884,7 @@ export default function TaskBoardApp() {
             setEditingTask(null);
           }}
           onSave={handleSaveTask}
+          onAddClient={handleQuickAddClient}
         />
       )}
 

@@ -1,24 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, isApprovedAdmin } from "@/lib/auth";
-import { appendActivity, extractAndSyncRequestData, getDb, sanitizeUser, saveDb } from "@/lib/db";
+import { appendActivity, getDb, getStorageInfo, NO_STORE_HEADERS, sanitizeUser, saveDb } from "@/lib/db";
 import { createInitialDatabase } from "@/lib/seed-data";
 
 export async function GET(request: NextRequest) {
   const db = await getDb();
-  await extractAndSyncRequestData(request, db);
-
   const user = await getCurrentUser(request);
 
-  return NextResponse.json({
-    user,
-    tasks: db.tasks,
-    clients: db.clients,
-    team: db.team,
-    estimateBuffer: db.estimateBuffer,
-    users: db.users.map(sanitizeUser),
-    activityLog: db.activityLog,
-    deletedTaskIds: db.deletedTaskIds || [],
-  });
+  return NextResponse.json(
+    {
+      user,
+      tasks: db.tasks,
+      clients: db.clients,
+      team: db.team,
+      estimateBuffer: db.estimateBuffer,
+      users: db.users.map(sanitizeUser),
+      activityLog: db.activityLog,
+      deletedTaskIds: db.deletedTaskIds || [],
+      storage: getStorageInfo(),
+    },
+    { headers: NO_STORE_HEADERS }
+  );
 }
 
 export async function PUT(request: NextRequest) {
@@ -26,7 +28,7 @@ export async function PUT(request: NextRequest) {
   if (!isApprovedAdmin(user)) {
     return NextResponse.json(
       { error: "Only approved Admins can modify board settings." },
-      { status: 403 }
+      { status: 403, headers: NO_STORE_HEADERS }
     );
   }
 
@@ -45,14 +47,17 @@ export async function PUT(request: NextRequest) {
       category: "TASK",
     });
     await saveDb(fresh);
-    return NextResponse.json({
-      tasks: fresh.tasks,
-      clients: fresh.clients,
-      team: fresh.team,
-      estimateBuffer: fresh.estimateBuffer,
-      users: fresh.users.map(sanitizeUser),
-      activityLog: fresh.activityLog,
-    });
+    return NextResponse.json(
+      {
+        tasks: fresh.tasks,
+        clients: fresh.clients,
+        team: fresh.team,
+        estimateBuffer: fresh.estimateBuffer,
+        users: fresh.users.map(sanitizeUser),
+        activityLog: fresh.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
   if (body.action === "import_data") {
@@ -70,15 +75,21 @@ export async function PUT(request: NextRequest) {
     });
 
     await saveDb(db);
-    return NextResponse.json({
-      tasks: db.tasks,
-      clients: db.clients,
-      team: db.team,
-      estimateBuffer: db.estimateBuffer,
-      users: db.users.map(sanitizeUser),
-      activityLog: db.activityLog,
-    });
+    return NextResponse.json(
+      {
+        tasks: db.tasks,
+        clients: db.clients,
+        team: db.team,
+        estimateBuffer: db.estimateBuffer,
+        users: db.users.map(sanitizeUser),
+        activityLog: db.activityLog,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   }
 
-  return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+  return NextResponse.json(
+    { error: "Unknown action" },
+    { status: 400, headers: NO_STORE_HEADERS }
+  );
 }
