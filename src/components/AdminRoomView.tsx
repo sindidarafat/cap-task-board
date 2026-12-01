@@ -526,7 +526,12 @@ export default function AdminRoomView({
               </p>
             </div>
             <div>
-              {liveStorageInfo?.isPersistent ? (
+              {liveStorageInfo?.isPersistent && liveStorageInfo?.dbConnected === false ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#ffe1e5] text-[#9c0006]">
+                  <span className="w-2 h-2 rounded-full bg-[#dc2626]" />
+                  Database Connection Error
+                </span>
+              ) : liveStorageInfo?.isPersistent ? (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-bold bg-[#dcfce7] text-[#15803d]">
                   <span className="w-2 h-2 rounded-full bg-[#16a34a]" />
                   Connected: {liveStorageInfo.providerLabel} — All PCs &amp; phones stay synced
@@ -541,13 +546,30 @@ export default function AdminRoomView({
           </div>
 
           <div className="p-4 sm:p-5 bg-[#fbfcfe] text-[13px] text-[#2d3446]">
-            {liveStorageInfo?.isPersistent ? (
+            {liveStorageInfo?.isPersistent && liveStorageInfo?.dbConnected === false ? (
+              <div className="p-3.5 rounded-lg bg-[#ffe1e5] border border-[#f5c2c7] text-[#9c0006] space-y-1">
+                <div className="font-bold text-[13px]">
+                  Cloud database error detected
+                </div>
+                <p className="text-[12.5px]">
+                  {liveStorageInfo.error || "Unable to connect to the configured cloud database."}
+                </p>
+              </div>
+            ) : liveStorageInfo?.isPersistent ? (
               <div className="flex items-start gap-2.5 text-[#166534]">
                 <span className="font-bold">✓</span>
-                <p>
-                  Cloud database <span className="font-semibold">{liveStorageInfo.providerLabel}</span> is active.
-                  Every task, client, team update, and account change saves directly to shared storage so all PCs, laptops, and phones stay in sync.
-                </p>
+                <div className="space-y-1">
+                  <p>
+                    Cloud database <span className="font-semibold">{liveStorageInfo.providerLabel}</span> is active.
+                    Every task, client, team update, and account change saves directly to shared storage using row-locked atomic transactions so all PCs, laptops, and phones stay in sync.
+                  </p>
+                  {liveStorageInfo.lastSavedAt && (
+                    <p className="text-[12px] text-[#15803d] font-medium">
+                      Last synced to database:{" "}
+                      {new Date(liveStorageInfo.lastSavedAt).toLocaleString()}
+                    </p>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="p-3.5 rounded-lg bg-[#fffbeb] border border-[#fde68a] text-[#92400e] space-y-1.5">

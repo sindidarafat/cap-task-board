@@ -32,6 +32,14 @@ export const NO_STORE_HEADERS = {
   "Cache-Control": "no-store, no-cache, must-revalidate",
 };
 
+export class RouteError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 function getPostgresConnectionString(): string | null {
   const candidates = [
     process.env.DATABASE_URL_POOLED,
@@ -91,13 +99,71 @@ function getPgPool(connStr: string): Pool {
   if (!globalThis.__capPgPool) {
     const isLocalHost =
       connStr.includes("localhost") || connStr.includes("127.0.0.1");
-    globalThis.__capPgPool = new Pool({
+    const pool = new Pool({
       connectionString: connStr,
       max: 5,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 10000,
       ssl: isLocalHost ? false : { rejectUnauthorized: false },
     });
+    pool.on("error", (err) => {
+      console.error("PG pool idle error:", err);
+    });
+    globalThis.__capPgPool = pool;
   }
   return globalThis.__capPgPool;
+}
+
+function isTransientPgError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  if (err instanceof RouteError) return false;
+  const code = String((err as { code?: unknown }).code || "");
+  const msg = String((err as { message?: unknown }).message || "").toLowerCase();
+  const transientCodes = new Set([
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ETIMEDOUT",
+    "EPIPE",
+    "57P01",
+    "57P02",
+    "57P03",
+    "08000",
+    "08003",
+    "08006",
+    "40001",
+  ]);
+  if (transientCodes.has(code)) return true;
+  return (
+    msg.includes("connection terminated unexpectedly") ||
+    msg.includes("timeout") ||
+    msg.includes("socket") ||
+    msg.includes("econnreset") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("endpoint is starting") ||
+    msg.includes("compute is waking up")
+  );
+}
+
+async function withPgRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3
+): Promise<T> {
+  const delays = [300, 700];
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts || !isTransientPgError(err)) {
+        throw err;
+      }
+      const waitMs = delays[attempt - 1] ?? 700;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+  throw lastError;
 }
 
 async function ensurePgTable(pool: Pool): Promise<void> {
@@ -112,44 +178,93 @@ async function ensurePgTable(pool: Pool): Promise<void> {
   globalThis.__capPgTableReady = true;
 }
 
-async function readFromPostgres(): Promise<DatabaseSchema | null> {
+function toIsoString(val: unknown): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString();
+  const parsed = new Date(String(val));
+  return isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+function parseRowData(raw: unknown): DatabaseSchema {
+  if (typeof raw === "string") {
+    return JSON.parse(raw) as DatabaseSchema;
+  }
+  return raw as DatabaseSchema;
+}
+
+async function readFromPostgres(): Promise<{
+  data: DatabaseSchema;
+  updatedAt: string | null;
+} | null> {
   const connStr = getPostgresConnectionString();
   if (!connStr) return null;
 
-  try {
+  return withPgRetry(async () => {
     const pool = getPgPool(connStr);
     await ensurePgTable(pool);
-    const res = await pool.query<{ data: DatabaseSchema | string }>(
-      "SELECT data FROM cap_taskboard_state WHERE id = 'main' LIMIT 1"
+    const res = await pool.query<{
+      data: DatabaseSchema | string;
+      updated_at: Date | string | null;
+    }>(
+      "SELECT data, updated_at FROM cap_taskboard_state WHERE id = 'main' LIMIT 1"
     );
     if (!res.rows || res.rows.length === 0) return null;
-    const raw = res.rows[0].data;
-    if (typeof raw === "string") {
-      return JSON.parse(raw) as DatabaseSchema;
-    }
-    return raw as DatabaseSchema;
-  } catch (err) {
-    console.error("Failed to read from PostgreSQL:", err);
-    return null;
-  }
+    return {
+      data: parseRowData(res.rows[0].data),
+      updatedAt: toIsoString(res.rows[0].updated_at),
+    };
+  });
 }
 
-async function writeToPostgres(data: DatabaseSchema): Promise<void> {
+async function bootstrapPostgresIfEmpty(
+  seedData: DatabaseSchema
+): Promise<{ data: DatabaseSchema; updatedAt: string | null }> {
   const connStr = getPostgresConnectionString();
-  if (!connStr) return;
+  if (!connStr) {
+    throw new Error("PostgreSQL connection string is not configured.");
+  }
 
-  try {
+  return withPgRetry(async () => {
     const pool = getPgPool(connStr);
     await ensurePgTable(pool);
     await pool.query(
       `INSERT INTO cap_taskboard_state (id, data, updated_at)
        VALUES ('main', $1::jsonb, NOW())
-       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+       ON CONFLICT (id) DO NOTHING`,
+      [JSON.stringify(seedData)]
+    );
+    const res = await pool.query<{
+      data: DatabaseSchema | string;
+      updated_at: Date | string | null;
+    }>(
+      "SELECT data, updated_at FROM cap_taskboard_state WHERE id = 'main' LIMIT 1"
+    );
+    if (!res.rows || res.rows.length === 0) {
+      throw new Error("Failed to initialize PostgreSQL state row.");
+    }
+    return {
+      data: parseRowData(res.rows[0].data),
+      updatedAt: toIsoString(res.rows[0].updated_at),
+    };
+  });
+}
+
+async function writeToPostgres(data: DatabaseSchema): Promise<string | null> {
+  const connStr = getPostgresConnectionString();
+  if (!connStr) return null;
+
+  return withPgRetry(async () => {
+    const pool = getPgPool(connStr);
+    await ensurePgTable(pool);
+    const res = await pool.query<{ updated_at: Date | string | null }>(
+      `INSERT INTO cap_taskboard_state (id, data, updated_at)
+       VALUES ('main', $1::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+       RETURNING updated_at`,
       [JSON.stringify(data)]
     );
-  } catch (err) {
-    console.error("Failed to write to PostgreSQL:", err);
-  }
+    return toIsoString(res.rows?.[0]?.updated_at) || new Date().toISOString();
+  });
 }
 
 function mergeDatabases(base: DatabaseSchema, overlay: DatabaseSchema): DatabaseSchema {
@@ -322,77 +437,45 @@ async function readFromVercelKV(): Promise<DatabaseSchema | null> {
   const creds = getRedisCredentials();
   if (!creds) return null;
 
-  try {
-    const res = await fetch(creds.url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${creds.token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(["GET", REDIS_KEY]),
-      cache: "no-store",
-    });
-    if (!res.ok) {
-      console.error("Failed to read from Redis/KV:", res.status, await res.text());
-      return null;
-    }
-    const body = (await res.json()) as { result?: unknown };
-    return parseRedisPayload(body.result);
-  } catch (err) {
-    console.error("Error reading from Redis/KV:", err);
-    return null;
+  const res = await fetch(creds.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${creds.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(["GET", REDIS_KEY]),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Failed to read from Redis/KV (${res.status}): ${errText}`);
   }
+  const body = (await res.json()) as { result?: unknown };
+  return parseRedisPayload(body.result);
 }
 
 async function writeToVercelKV(data: DatabaseSchema): Promise<void> {
   const creds = getRedisCredentials();
   if (!creds) return;
 
-  try {
-    const res = await fetch(creds.url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${creds.token}`,
-        "Content-Type": "application/json",
-      },
-      body: buildRedisSetBody(data),
-      cache: "no-store",
-    });
-    if (!res.ok) {
-      console.error("Failed to write to Redis/KV:", res.status, await res.text());
-    }
-  } catch (err) {
-    console.error("Error writing to Redis/KV:", err);
+  const res = await fetch(creds.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${creds.token}`,
+      "Content-Type": "application/json",
+    },
+    body: buildRedisSetBody(data),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Failed to write to Redis/KV (${res.status}): ${errText}`);
   }
 }
 
-export async function getDb(): Promise<DatabaseSchema> {
+export function normalizeDb(db: DatabaseSchema, isPersistent: boolean): DatabaseSchema {
   const initial = createInitialDatabase();
-  const storage = getStorageInfo();
-  let db: DatabaseSchema | null = null;
-  let needsCloudBootstrap = false;
 
-  if (storage.mode === "postgres") {
-    db = await readFromPostgres();
-    if (!db) {
-      db = readFromDisk() || initial;
-      needsCloudBootstrap = true;
-    }
-  } else if (storage.mode === "redis") {
-    db = await readFromVercelKV();
-    if (!db) {
-      db = readFromDisk() || initial;
-      needsCloudBootstrap = true;
-    }
-  } else {
-    if (globalThis.__capDbCache) {
-      db = globalThis.__capDbCache;
-    } else {
-      db = readFromDisk() || initial;
-    }
-  }
-
-  // Seed missing/empty arrays cleanly without resurrecting deleted members
   if (!Array.isArray(db.users) || db.users.length === 0) {
     db.users = initial.users;
   } else {
@@ -403,7 +486,7 @@ export async function getDb(): Promise<DatabaseSchema> {
           u.id === initUser.id
       );
       if (idx !== -1) {
-        if (!storage.isPersistent && initUser.role === "ADMIN" && db.users[idx].role !== "ADMIN") {
+        if (!isPersistent && initUser.role === "ADMIN" && db.users[idx].role !== "ADMIN") {
           db.users[idx].role = "ADMIN";
           db.users[idx].adminRequestStatus = "APPROVED";
         }
@@ -458,25 +541,166 @@ export async function getDb(): Promise<DatabaseSchema> {
     };
   }
 
-  globalThis.__capDbCache = db;
+  return db;
+}
 
-  if (needsCloudBootstrap) {
-    await saveDb(db);
+export async function getDbWithMeta(): Promise<{
+  db: DatabaseSchema;
+  storage: StorageInfo;
+}> {
+  const initial = createInitialDatabase();
+  const baseInfo = getStorageInfo();
+
+  if (baseInfo.mode === "postgres") {
+    let row = await readFromPostgres();
+    if (!row) {
+      const seed = normalizeDb(readFromDisk() || initial, true);
+      row = await bootstrapPostgresIfEmpty(seed);
+    }
+    const db = normalizeDb(row.data, true);
+    globalThis.__capDbCache = db;
+    return {
+      db,
+      storage: {
+        ...baseInfo,
+        dbConnected: true,
+        lastSavedAt: row.updatedAt,
+        error: null,
+      },
+    };
   }
 
+  if (baseInfo.mode === "redis") {
+    let db = await readFromVercelKV();
+    if (!db) {
+      db = normalizeDb(readFromDisk() || initial, true);
+      await writeToVercelKV(db);
+    } else {
+      db = normalizeDb(db, true);
+    }
+    globalThis.__capDbCache = db;
+    return {
+      db,
+      storage: {
+        ...baseInfo,
+        dbConnected: true,
+        lastSavedAt: null,
+        error: null,
+      },
+    };
+  }
+
+  const rawLocal = globalThis.__capDbCache || readFromDisk() || initial;
+  const db = normalizeDb(rawLocal, false);
+  globalThis.__capDbCache = db;
+  return {
+    db,
+    storage: {
+      ...baseInfo,
+      dbConnected: !process.env.VERCEL,
+      lastSavedAt: null,
+      error: null,
+    },
+  };
+}
+
+export async function getDb(): Promise<DatabaseSchema> {
+  const { db } = await getDbWithMeta();
   return db;
 }
 
 export async function saveDb(data: DatabaseSchema): Promise<DatabaseSchema> {
-  globalThis.__capDbCache = data;
-  writeToDisk(data);
   const storage = getStorageInfo();
   if (storage.mode === "postgres") {
     await writeToPostgres(data);
   } else if (storage.mode === "redis") {
     await writeToVercelKV(data);
   }
+  globalThis.__capDbCache = data;
+  writeToDisk(data);
   return data;
+}
+
+export async function mutateDb<T>(
+  mutator: (db: DatabaseSchema) => Promise<T> | T
+): Promise<{ db: DatabaseSchema; result: T; lastSavedAt: string | null }> {
+  const storage = getStorageInfo();
+
+  if (storage.mode === "postgres") {
+    const connStr = getPostgresConnectionString()!;
+    return withPgRetry(async () => {
+      const pool = getPgPool(connStr);
+      await ensurePgTable(pool);
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+
+        let res = await client.query<{
+          data: DatabaseSchema | string;
+          updated_at: Date | string | null;
+        }>(
+          "SELECT data, updated_at FROM cap_taskboard_state WHERE id = 'main' FOR UPDATE"
+        );
+
+        if (!res.rows || res.rows.length === 0) {
+          const seed = normalizeDb(readFromDisk() || createInitialDatabase(), true);
+          await client.query(
+            `INSERT INTO cap_taskboard_state (id, data, updated_at)
+             VALUES ('main', $1::jsonb, NOW())
+             ON CONFLICT (id) DO NOTHING`,
+            [JSON.stringify(seed)]
+          );
+          res = await client.query<{
+            data: DatabaseSchema | string;
+            updated_at: Date | string | null;
+          }>(
+            "SELECT data, updated_at FROM cap_taskboard_state WHERE id = 'main' FOR UPDATE"
+          );
+        }
+
+        const db = normalizeDb(parseRowData(res.rows[0].data), true);
+        const result = await mutator(db);
+
+        const updateRes = await client.query<{ updated_at: Date | string | null }>(
+          `UPDATE cap_taskboard_state
+           SET data = $1::jsonb, updated_at = NOW()
+           WHERE id = 'main'
+           RETURNING updated_at`,
+          [JSON.stringify(db)]
+        );
+        await client.query("COMMIT");
+
+        globalThis.__capDbCache = db;
+        writeToDisk(db);
+
+        return {
+          db,
+          result,
+          lastSavedAt:
+            toIsoString(updateRes.rows?.[0]?.updated_at) ||
+            new Date().toISOString(),
+        };
+      } catch (err) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    });
+  }
+
+  const db = await getDb();
+  const result = await mutator(db);
+  await saveDb(db);
+  return {
+    db,
+    result,
+    lastSavedAt: new Date().toISOString(),
+  };
 }
 
 export function sanitizeUser(u: UserAccount): SafeUserAccount {

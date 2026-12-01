@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, isApprovedAdmin } from "@/lib/auth";
-import { appendActivity, getDb, getStorageInfo, NO_STORE_HEADERS, saveDb } from "@/lib/db";
+import { appendActivity, getDb, getDbWithMeta, NO_STORE_HEADERS, saveDb } from "@/lib/db";
 import { getEmailConfig, sendEmail } from "@/lib/email";
 
 export async function GET(request: NextRequest) {
@@ -15,7 +15,7 @@ export async function GET(request: NextRequest) {
 
     const config = await getEmailConfig();
     const envKey = (process.env.RESEND_API_KEY || "").trim();
-    const db = await getDb();
+    const { db, storage } = await getDbWithMeta();
     const dbKey = (db.settings?.resendApiKey || "").trim();
 
     // Mask key for safety (e.g., re_123***89)
@@ -35,7 +35,7 @@ export async function GET(request: NextRequest) {
         hasDbKey: Boolean(dbKey),
         maskedApiKey: maskedKey,
         fromEmail: config.fromEmail,
-        storage: getStorageInfo(),
+        storage,
       },
       { headers: NO_STORE_HEADERS }
     );

@@ -132,6 +132,9 @@ export interface StorageInfo {
   mode: "postgres" | "redis" | "local";
   isPersistent: boolean;
   providerLabel: string;
+  dbConnected?: boolean;
+  lastSavedAt?: string | null;
+  error?: string | null;
 }
 
 export interface DatabaseSchema {
